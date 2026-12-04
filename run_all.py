@@ -7,14 +7,18 @@ run_all.py — the whole runnable pipeline, one command.
     python run_all.py --list       # show the plan and exit
     python run_all.py --figures    # only the figure steps (assumes 01/02 done)
 
-Preflight-checks the inputs, skips any step whose outputs already exist, and
-skips (with a warning, not an error) any step whose inputs are absent — so the
-CEBRA half still runs if the twin handoff files are missing.
+Preflight-checks the inputs, skips any step that finished cleanly before (a
+marker in <outputs>/.done is written after each successful step; changed
+settings or newer inputs rerun it), and skips with a warning any step whose
+inputs are absent. Inside the twin step every trained model is checkpointed,
+so a rerun after a disconnect only trains the seeds that are missing.
 
 Every stage runs from here; the build-dataset stage is skipped when its inputs
 are absent and the dataset already exists.
 """
 import argparse
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -25,7 +29,8 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'src'))
 from config import (PPNET_TRAIN, PPNET_TEST, prep, embeddings, TWIN_NPZ,
                     HANDOFF_STEP4, HANDOFF_MATCH, CLINICAL_CSV, PREPROCESS,
-                    FIG_CEBRA, ROOT)   # noqa: E402
+                    FIG_CEBRA, ROOT, OUT, PREP as PREP_CFG, TRAIN as TRAIN_CFG,
+                    TWIN_TRAIN)   # noqa: E402
 
 PPNET = [PPNET_TRAIN, PPNET_TEST]
 TWIN = [HANDOFF_STEP4, HANDOFF_MATCH]
@@ -68,20 +73,41 @@ def missing(paths):
     return [p for p in paths if not Path(p).exists()]
 
 
-def stale(needs, makes):
-    """
-    True when an output is older than an input, i.e. it was built from data
-    that has since been rebuilt. Existence alone is not enough: rebuilding the
-    dataset must invalidate everything downstream, or a run silently mixes a
-    new dataset with an old embedding.
-    """
-    if not makes:
-        return False
-    newest_in = max((Path(p).stat().st_mtime for p in needs if Path(p).exists()),
-                    default=0)
-    oldest_out = min((Path(p).stat().st_mtime for p in makes if Path(p).exists()),
-                     default=0)
-    return oldest_out < newest_in
+# A step is done only when it exited cleanly: a marker is written after success.
+# Output files alone are not proof -- a disconnect mid-write leaves a partial file.
+# The marker also records the step's settings, so changing them reruns the step.
+DONE_DIR = OUT / '.done'
+STEP_SETTINGS = {'run_build_dataset': PREPROCESS, 'run_cebra_features': PREP_CFG,
+                 'run_train_cebra': TRAIN_CFG, 'run_train_twin': TWIN_TRAIN}
+
+
+def settings_hash(script):
+    cfg = STEP_SETTINGS.get(script[:-3], {})
+    return hashlib.sha1(json.dumps(cfg, sort_keys=True, default=str).encode()).hexdigest()[:10]
+
+
+def why_not_done(script, needs, makes):
+    """None when the step can be skipped, else the reason it must run."""
+    m = DONE_DIR / (script[:-3] + '.json')
+    if missing(makes):
+        return 'outputs missing'
+    if not m.exists():
+        return 'never finished'
+    if json.loads(m.read_text()).get('settings') != settings_hash(script):
+        return 'settings changed'
+    newest_in = max((Path(p).stat().st_mtime for p in needs if Path(p).exists()), default=0)
+    if newest_in > m.stat().st_mtime:
+        return 'inputs are newer than its last run'
+    return None
+
+
+def mark_done(script):
+    DONE_DIR.mkdir(parents=True, exist_ok=True)
+    m = DONE_DIR / (script[:-3] + '.json')
+    tmp = m.with_name(m.name + '.tmp')
+    tmp.write_text(json.dumps({'settings': settings_hash(script),
+                               'finished': time.strftime('%Y-%m-%d %H:%M:%S')}))
+    os.replace(tmp, m)
 
 
 def main():
@@ -126,12 +152,13 @@ def main():
             results.append((name, 'SKIP', 0, 'inputs missing'))
             print(f'--- {name}: skipped, inputs missing')
             continue
-        if makes and not a.force and not missing(makes):
-            if not stale(needs, makes):
+        if makes and not a.force:
+            why = why_not_done(script, needs, makes)
+            if why is None:
                 results.append((name, 'CACHED', 0, ''))
-                print(f'--- {name}: up to date')
+                print(f'--- {name}: done earlier, skipping')
                 continue
-            print(f'--- {name}: inputs are newer than outputs, rebuilding')
+            print(f'--- {name}: running ({why})')
         print(f'\n{"=" * 62}\n== {name}\n{"=" * 62}', flush=True)
         t0 = time.time()
         r = subprocess.run([sys.executable, str(ROOT / 'scripts' / script)],
@@ -141,6 +168,8 @@ def main():
             results.append((name, 'FAIL', dt, f'exit {r.returncode}'))
             print(f'\n{name} FAILED (exit {r.returncode}). Stopping.')
             break
+        if makes:
+            mark_done(script)
         results.append((name, 'OK', dt, ''))
 
     print('\n' + '=' * 58)
@@ -149,6 +178,7 @@ def main():
     print(f'  {"TOTAL":20s}         {time.time() - t_all:7.0f}s')
     print('=' * 58)
     print(f'  figures: {FIGS}')
+    print(f'  everything is under: {OUT.parent if OUT.name == "outputs" else OUT}')
     return 1 if any(r[1] == 'FAIL' for r in results) else 0
 
 

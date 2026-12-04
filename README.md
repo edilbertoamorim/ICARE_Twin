@@ -54,13 +54,32 @@ python tests/smoke_test.py    # synthetic end-to-end check, ~5 min
 
 ### On Colab
 
-Put `notebooks/run_pipeline_colab.ipynb` in the Drive folder holding the data
-and open it with Colab. It detects the route, clones this repo, installs, runs
-every stage, and copies results back beside the data. GPU **and high-RAM** —
-the twin peaks at ~15.9 GB, above free tier's 12.7 GB.
+Open `notebooks/run_pipeline_colab.ipynb` in Colab (GPU **and** High-RAM: the twin
+peaks at ~15.9 GB). It works on one Drive *project folder*:
 
-Route A reads the raw 54 GB over the Drive mount rather than copying it, so
-the build is slower there than on a local disk.
+```
+MyDrive/<PROJECT>/data/tables/    ICARE_clinical.csv, split_train.csv, split_test.csv   (you supply)
+MyDrive/<PROJECT>/data/dataset/   PPNet_data_train.npz, PPNet_data_test.npz              (you supply, route B)
+MyDrive/<PROJECT>/data/raw/       protopnet/, qeeg/, offsets.csv                         (you supply, route A only)
+MyDrive/<PROJECT>/data/cebra, data/twin, outputs/                                         (pipeline writes)
+```
+
+The pipeline reads and writes there directly (`CEBRA_DATA`, `CEBRA_OUT`), so every result is on Drive
+the moment it exists. After a disconnect, rerun the notebook: finished steps are skipped
+(`outputs/.done/`), and inside the twin step every trained seed is loaded from
+`outputs/models/checkpoints/` instead of retrained, so only the missing seeds train.
+
+Route A reads the raw 54 GB over the Drive mount, so the build is slower there than on a local disk.
+
+### Resuming and rerunning
+
+- A step is skipped only if it **finished**: a marker is written to `outputs/.done/` after it exits
+  cleanly. A disconnect mid-step leaves no marker, so the step reruns (its checkpoints make that cheap).
+- A step reruns by itself if its settings in `config.py` change or any of its inputs is newer.
+- Checkpoint folders are named by a fingerprint of the training data, settings and training code;
+  change any of them and a fresh folder is used, so stale weights are never loaded.
+- To force one step: delete its marker in `outputs/.done/`. To start over: delete `outputs/`,
+  `data/cebra/` and `data/twin/` (keep `data/tables/` and `data/dataset/`).
 
 ### Choosing CEBRA hyperparameters (one-off)
 
