@@ -744,7 +744,9 @@ print({h: round(tw_h[h], 3) for h in KS})
 # Compared with the deployed distilled twin, hour by hour and on the full recording, paired bootstrap.
 _pstep(f'distillation ablation: {N_TWIN} twin seeds trained without the teacher')
 from sklearn.metrics import average_precision_score as _aps
-TW_ND = [train_twin(CFG2, sd, Xf_tr, bmtr, FT_tr, y_train, AUX=AUXTR, soft=None, hard_w=1.0, distill_w=0.0)
+_K_ND = _fp('twin-nodistill', CFG2, _H_DATA, _H_CODE)
+TW_ND = [cached('twin-nodistill', _K_ND, sd, _twin_build,
+                lambda: train_twin(CFG2, sd, Xf_tr, bmtr, FT_tr, y_train, AUX=AUXTR, soft=None, hard_w=1.0, distill_w=0.0))
          for sd in _bar(range(7, 7 + 10 * N_TWIN, 10), 'no-distill twin seeds', total=N_TWIN, unit='seed')]
 _lg_d = np.mean([predict_twin(m, Xf_te, bmte)[0] for m in TW], 0); _lg_n = np.mean([predict_twin(m, Xf_te, bmte)[0] for m in TW_ND], 0)
 def _at(lg, h):
