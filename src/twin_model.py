@@ -605,17 +605,20 @@ REFM = [cached('reference', _K_REF, sd, lambda: OutcomeTransformer(CFG, N_FEAT).
                lambda: train_seed(CFG, sd, XB_tr, M_ms_tr, C_train_s, y_train, IIIC_TR, N_FEAT, TF_MEAN, TF_STD, anytime_aug=True))
         for sd in _bar(range(7, 7 + 10 * N_REF, 10), 'reference seeds', total=N_REF, unit='seed')]
 # teacher's hour-by-hour test prediction (TTA-averaged across seeds)
-ref_hourly = {h: np.nanmean([predict_hourly(m, XB_te, M_ms_te, C_test_s, KS, TF_MEAN, TF_STD)[h] for m in REFM], 0) for h in KS}
+_pstep(f'reference: hour-by-hour test predictions ({len(REFM)} models x {len(KS)} cutoffs, test-time augmentation)')
+ref_hourly = {h: np.nanmean([predict_hourly(m, XB_te, M_ms_te, C_test_s, KS, TF_MEAN, TF_STD)[h] for m in REFM], 0)
+              for h in _bar(KS, 'reference test cutoffs', total=len(KS), unit='cutoff')}
 covO = {h: (M_ms_te[:, :h2slot(h)].sum(1) > 0) for h in KS}
 REF_HOURLY = {h: auc(y_test[covO[h]], ref_hourly[h][covO[h]]) for h in KS}
 @torch.no_grad()
 # teacher's soft P(good) at each block on TRAIN -> the targets the twin is distilled toward
 def ref_soft_blocks(models, Xb, M, C):
     soft = np.zeros((len(Xb), BLK), np.float32)
-    for b in range(BLK):
+    for b in _bar(range(BLK), 'teacher soft targets (train)', total=BLK, unit='block'):
         s = h2slot(b + 1); Mh = M.copy(); Mh[:, s:] = 0.0; valid = Mh.sum(1) > 0; Mf = Mh.copy(); Mf[~valid, 0] = 1.0
         p = np.mean([predict_tta(m, Xb, Mf, C, TF_MEAN, TF_STD, n_aug=0) for m in models], 0); p[~valid] = 0.5; soft[:, b] = p
     return soft
+_pstep(f'reference: soft targets for distillation ({len(REFM)} models x {BLK} blocks on train)')
 SOFT_TR = ref_soft_blocks(REFM, XB_tr, M_ms_tr, C_train_s)
 print('reference @84h', round(REF_HOURLY[84], 4))
 
@@ -623,6 +626,7 @@ print('reference @84h', round(REF_HOURLY[84], 4))
 _stage(11, 27, 'TRAIN digital twin')
 # Build block features and train the distilled digital twin (seed ensemble)
 # fit the Step-3 block features on TRAIN (causal-prefix variant)
+_pstep('twin block features: fit on train, build train + test')
 BREF = fit_refs('rich_prefix', X_ms_tr, M_ms_tr)
 Xf_tr, FT_tr, bmtr = make_features(BREF, X_ms_tr, M_ms_tr, C_train_s)
 Xf_te, FT_te, bmte = make_features(BREF, X_ms_te, M_ms_te, C_test_s)
@@ -699,6 +703,7 @@ def scenario(streams, use_clin, has_eeg):
         mods = [cached('ablation-' + '+'.join(streams) + ('+clin' if use_clin else ''), _k, sd, lambda: OutcomeTransformer(CFG, n_feat).to(DEVICE),
                        lambda: train_seed(CFG, sd, Xtr, M_ms_tr, Ctr, y_train, IIIC_TR, n_feat, TF_MEAN, TF_STD, use_temp_feats=has_eeg, anytime_aug=True))
                 for sd in ABL_SEEDS]
+        _pstep(f'    {"+".join(streams)}{"+clin" if use_clin else ""}: evaluating {len(mods)} models on test')
         hr = {h: np.nanmean([predict_hourly(m, Xte, M_ms_te, Cte, KS, TF_MEAN, TF_STD, use_temp_feats=has_eeg)[h] for m in mods], 0) for h in KS}
         p = np.mean([predict_tta(m, Xte, M_ms_te, Cte, TF_MEAN, TF_STD, use_temp_feats=has_eeg) for m in mods], 0)
     finally:
