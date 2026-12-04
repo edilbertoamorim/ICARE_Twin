@@ -71,8 +71,8 @@ TRAIN = dict(
     TIME_OFFSET        = 144,      # 144 bins x 5 min = 12 h
     BATCH_SIZE         = 1024,
     MAX_ITER           = 20000,
-    TEMPERATURE        = 0.5,
-    NUM_UNITS          = 16,
+    TEMPERATURE        = 0.25,     # selected by 5-fold CV on training patients (run_cebra_tuning.py)
+    NUM_UNITS          = 64,       # selected by the same CV; label set (with cpc_binary) unchanged
     LR                 = 3e-4,
     KNN_NEIGHBORS      = 10,
     SEED               = 42,
