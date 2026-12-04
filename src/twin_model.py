@@ -539,6 +539,51 @@ N_CAL = int(_TT.get('N_CAL', 10))
 # locked twin recipe: lean on the teacher (low hard-label weight) + strong distillation
 TWIN_CFG = dict(hard_w=0.3, distill_w=8, distill_mode='kdbce')
 KS = CUTOFF_HOURS
+
+# ── per-seed checkpoints ─────────────────────────────────────────────
+# Every trained model is written to MODELS_DIR/checkpoints/<group>-<key>/seedNNN.pt the moment
+# it finishes, together with the RNG state at that point. A rerun loads finished seeds instead of
+# retraining them and restores the RNG state, so everything downstream runs exactly as if the seed
+# had just been trained. <key> fingerprints the training data, settings and training code, so a
+# change to any of them starts a fresh folder and stale weights are never reused.
+import hashlib, inspect
+CKPT_DIR = MODELS_DIR / 'checkpoints'
+def _fp(*parts):
+    h = hashlib.sha1()
+    for x in parts:
+        if isinstance(x, np.ndarray):                # row by row: no full copy of a multi-GB array
+            h.update(str((x.shape, x.dtype.str)).encode())
+            for r in (x if x.ndim > 1 else [x]): h.update(np.ascontiguousarray(r).view(np.uint8).ravel())
+        else:
+            h.update(json.dumps(x, sort_keys=True, default=str).encode())
+    return h.hexdigest()[:10]
+def _code(*objs):
+    try: return [inspect.getsource(o) for o in objs]
+    except (OSError, TypeError): return ['source-unavailable']
+def _rng_get():
+    return dict(torch=torch.get_rng_state(), np=np.random.get_state(), py=random.getstate(),
+                cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+def _rng_set(r):
+    torch.set_rng_state(r['torch']); np.random.set_state(r['np']); random.setstate(r['py'])
+    if r['cuda'] is not None and torch.cuda.is_available(): torch.cuda.set_rng_state_all(r['cuda'])
+_CK_STATS = {'loaded': 0, 'trained': 0}
+def cached(group, key, seed, build, train):
+    """Load <group>/<seed> from its checkpoint if present, else train it and save it at once."""
+    d = CKPT_DIR / f'{group}-{key}'; d.mkdir(parents=True, exist_ok=True); f = d / f'seed{seed:03d}.pt'
+    if f.exists():
+        try:
+            ck = torch.load(f, map_location='cpu', weights_only=False)
+            m = build(); m.load_state_dict(ck['state']); _rng_set(ck['rng'])
+            _CK_STATS['loaded'] += 1; _plog(f'    {group} seed {seed}: loaded from checkpoint'); return m
+        except Exception as e:                      # a write cut off by a disconnect: retrain it
+            _plog(f'    {group} seed {seed}: checkpoint unreadable ({type(e).__name__}), retraining')
+    t0 = time.time(); m = train()
+    tmp = f.with_name(f.name + '.tmp')
+    torch.save({'state': m.state_dict(), 'rng': _rng_get()}, tmp); os.replace(tmp, f)   # atomic: never a half file
+    _CK_STATS['trained'] += 1; _plog(f'    {group} seed {seed}: trained in {time.time() - t0:.0f}s, saved'); return m
+_H_DATA = _fp(X_ms_tr_s, M_ms_tr, C_train_s, y_train)          # everything the models are trained from
+_H_CODE = _fp(_code(OutcomeTransformer, CrossAttnBlock, train_seed, TwinTransformer, train_twin, distill_term))
+_pstep(f'checkpoints: {CKPT_DIR}  (data {_H_DATA}, code {_H_CODE})')
 # reliability-curve helper for the calibration plots
 def reliab(y, p, nb=10):
     e = np.linspace(0, 1, nb + 1); idx = np.clip(np.digitize(p, e) - 1, 0, nb - 1); xs, ys = [], []
@@ -552,7 +597,9 @@ _stage(10, 27, 'TRAIN reference transformer')
 # Train the reference transformer (distillation teacher); its hour-by-hour AUC and soft per-block targets
 # train the reference-model ensemble = the distillation TEACHER (anytime-trained)
 _pstep(f'reference transformer: {N_REF} seeds')
-REFM = [train_seed(CFG, sd, XB_tr, M_ms_tr, C_train_s, y_train, IIIC_TR, N_FEAT, TF_MEAN, TF_STD, anytime_aug=True)
+_K_REF = _fp('reference', CFG, N_FEAT, _H_DATA, _H_CODE)
+REFM = [cached('reference', _K_REF, sd, lambda: OutcomeTransformer(CFG, N_FEAT).to(DEVICE),
+               lambda: train_seed(CFG, sd, XB_tr, M_ms_tr, C_train_s, y_train, IIIC_TR, N_FEAT, TF_MEAN, TF_STD, anytime_aug=True))
         for sd in _bar(range(7, 7 + 10 * N_REF, 10), 'reference seeds', total=N_REF, unit='seed')]
 # teacher's hour-by-hour test prediction (TTA-averaged across seeds)
 ref_hourly = {h: np.nanmean([predict_hourly(m, XB_te, M_ms_te, C_test_s, KS, TF_MEAN, TF_STD)[h] for m in REFM], 0) for h in KS}
@@ -580,7 +627,10 @@ Xf_te, FT_te, bmte = make_features(BREF, X_ms_te, M_ms_te, C_test_s)
 AUXTR = _bmean(X_ms_tr, M_ms_tr, PROBS_CH)[0]; lb = last_block(bmte)
 # train the distilled digital-twin ensemble (THE deliverable model)
 _pstep(f'digital twin: {N_TWIN} seeds')
-TW = [train_twin(CFG2, sd, Xf_tr, bmtr, FT_tr, y_train, AUX=AUXTR, soft=SOFT_TR, **TWIN_CFG)
+_K_TW = _fp('twin', CFG2, TWIN_CFG, _K_REF, _H_DATA, _H_CODE)
+_twin_build = lambda: TwinTransformer(Xf_tr.shape[2], FT_tr.shape[2], 256, CFG2['nlayers'], CFG2['nheads'], CFG2['dropout']).to(DEVICE)
+TW = [cached('twin', _K_TW, sd, _twin_build,
+             lambda: train_twin(CFG2, sd, Xf_tr, bmtr, FT_tr, y_train, AUX=AUXTR, soft=SOFT_TR, **TWIN_CFG))
       for sd in _bar(range(7, 7 + 10 * N_TWIN, 10), 'twin seeds', total=N_TWIN, unit='seed')]
 # the twin's full-data per-block P(good) for every test patient
 tw_prob = 1 / (1 + np.exp(-np.mean([predict_twin(m, Xf_te, bmte)[0] for m in TW], 0)))
@@ -604,7 +654,10 @@ def scenario(streams, use_clin, has_eeg):
     Ctr = C_train_s if use_clin else np.zeros_like(C_train_s); Cte = C_test_s if use_clin else np.zeros_like(C_test_s)
     e0 = EEG0; EEG0 = nf - 13
     try:
-        mods = [train_seed(CFG, sd, Xtr, M_ms_tr, Ctr, y_train, IIIC_TR, n_feat, TF_MEAN, TF_STD, use_temp_feats=has_eeg, anytime_aug=True) for sd in ABL_SEEDS]
+        _k = _fp('ablation', streams, use_clin, has_eeg, CFG, n_feat, _H_DATA, _H_CODE)
+        mods = [cached('ablation-' + '+'.join(streams) + ('+clin' if use_clin else ''), _k, sd, lambda: OutcomeTransformer(CFG, n_feat).to(DEVICE),
+                       lambda: train_seed(CFG, sd, Xtr, M_ms_tr, Ctr, y_train, IIIC_TR, n_feat, TF_MEAN, TF_STD, use_temp_feats=has_eeg, anytime_aug=True))
+                for sd in ABL_SEEDS]
         hr = {h: np.nanmean([predict_hourly(m, Xte, M_ms_te, Cte, KS, TF_MEAN, TF_STD, use_temp_feats=has_eeg)[h] for m in mods], 0) for h in KS}
         p = np.mean([predict_tta(m, Xte, M_ms_te, Cte, TF_MEAN, TF_STD, use_temp_feats=has_eeg) for m in mods], 0)
     finally:
@@ -667,11 +720,15 @@ _stage(15, 27, 'Figure 4 — calibration (TRAINS two more ensembles)')
 # hold out a calibration fold; the teacher + twin here are trained WITHOUT it (leakage-clean)
 rng = np.random.RandomState(0); perm = rng.permutation(len(y_train)); cal_i = perm[:len(y_train)//5]; fit_i = perm[len(y_train)//5:]
 _pstep(f'calibration reference: {N_CAL} seeds')
-RC = [train_seed(CFG, sd, XB_tr[fit_i], M_ms_tr[fit_i], C_train_s[fit_i], y_train[fit_i], IIIC_TR[fit_i], N_FEAT, TF_MEAN, TF_STD, anytime_aug=True)
+_K_RC = _fp('cal-reference', CFG, N_FEAT, fit_i, _H_DATA, _H_CODE)
+RC = [cached('cal-reference', _K_RC, sd, lambda: OutcomeTransformer(CFG, N_FEAT).to(DEVICE),
+             lambda: train_seed(CFG, sd, XB_tr[fit_i], M_ms_tr[fit_i], C_train_s[fit_i], y_train[fit_i], IIIC_TR[fit_i], N_FEAT, TF_MEAN, TF_STD, anytime_aug=True))
       for sd in _bar(range(7, 7 + 10 * N_CAL, 10), 'calibration seeds', total=N_CAL, unit='seed')]
 SOFT_FIT = ref_soft_blocks(RC, XB_tr[fit_i], M_ms_tr[fit_i], C_train_s[fit_i])
 _pstep(f'calibration twin: {N_CAL} seeds')
-TWC = [train_twin(CFG2, sd, Xf_tr[fit_i], bmtr[fit_i], FT_tr[fit_i], y_train[fit_i], AUX=AUXTR[fit_i], soft=SOFT_FIT, **TWIN_CFG)
+_K_TWC = _fp('cal-twin', CFG2, TWIN_CFG, _K_RC, fit_i, _H_DATA, _H_CODE)
+TWC = [cached('cal-twin', _K_TWC, sd, _twin_build,
+              lambda: train_twin(CFG2, sd, Xf_tr[fit_i], bmtr[fit_i], FT_tr[fit_i], y_train[fit_i], AUX=AUXTR[fit_i], soft=SOFT_FIT, **TWIN_CFG))
        for sd in _bar(range(7, 7 + 10 * N_CAL, 10), 'calibration twin seeds', total=N_CAL, unit='seed')]
 def sig(z): return 1 / (1 + np.exp(-z))
 # fit one temperature on the held-out fold (grid search minimizing BCE)
@@ -1087,3 +1144,4 @@ _json.dump(allm, open(MET_DIR / 'all_metrics.json', 'w'), indent=2, default=lamb
 print('saved', len(tables), 'tables to', MET_DIR, '+ all_metrics.json')
 
 print('\ntwin complete ->', OUT_DIR)
+_pstep(f"models: {_CK_STATS['trained']} trained this run, {_CK_STATS['loaded']} loaded from checkpoints in {CKPT_DIR}")
