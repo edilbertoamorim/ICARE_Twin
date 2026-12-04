@@ -97,8 +97,33 @@ def main():
         for p in stray[:10]:
             print(f'   {p.relative_to(tmp)}')
 
-    ok = r.returncode == 0 and not bad and not stray
-    print('\n' + ('PASS — full pipeline ran, every artifact in place'
+    # ── resume: what a Colab disconnect needs ─────────────────────────
+    # (1) a second run must skip every finished step; (2) with the twin step's
+    # marker and one trained seed removed, only that seed may be retrained.
+    def rerun():
+        q = subprocess.run([sys.executable, str(ROOT / 'run_all.py')], cwd=ROOT, env=env,
+                           capture_output=True, text=True)
+        return q.returncode, q.stdout + q.stderr
+    resume_bad = []
+    if r.returncode == 0:
+        code, out = rerun()
+        reran = [l for l in out.splitlines() if l.startswith('--- ') and '(' in l and 'running' in l]
+        print('\nresume 1 (nothing changed):', 'every step skipped' if not reran else reran)
+        if code or reran:
+            resume_bad.append('second run did not skip finished steps')
+        (tmp / 'outputs/.done/run_train_twin.json').unlink()
+        twin_ck = sorted((tmp / 'outputs/models/checkpoints').glob('twin-*/seed*.pt'))
+        twin_ck[0].unlink()
+        code, out = rerun()
+        summary = [l for l in out.splitlines() if 'trained this run' in l]
+        print('resume 2 (twin marker + one twin seed deleted):', summary[-1].strip() if summary else 'no summary line')
+        if code or not summary or ' 1 trained this run' not in summary[-1] or ' 0 loaded' in summary[-1]:
+            resume_bad.append('twin rerun did not load the surviving seeds and retrain only the lost one')
+        for m in resume_bad:
+            print('  FAIL', m)
+
+    ok = r.returncode == 0 and not bad and not stray and not resume_bad
+    print('\n' + ('PASS — full pipeline ran, every artifact in place, resume works'
                   if ok else 'FAIL'))
     if bad:
         print(f'  {len(bad)} missing artifact(s)')
