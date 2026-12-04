@@ -107,7 +107,11 @@ def main():
     resume_bad = []
     if r.returncode == 0:
         code, out = rerun()
-        reran = [l for l in out.splitlines() if l.startswith('--- ') and '(' in l and 'running' in l]
+        # the expensive steps; the two patient-specific figure steps name real cohort ids in
+        # their outputs, so on synthetic ids they always rerun (about a minute, by design)
+        heavy = ('build dataset', 'CEBRA features', 'train CEBRA', 'export for twin', 'train twin')
+        reran = [l for l in out.splitlines() if l.startswith('--- ') and 'running' in l
+                 and l[4:].split(':')[0] in heavy]
         print('\nresume 1 (nothing changed):', 'every step skipped' if not reran else reran)
         if code or reran:
             resume_bad.append('second run did not skip finished steps')
