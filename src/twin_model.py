@@ -320,10 +320,13 @@ def train_seed(cfg, seed, Xtr, Mtr, Ctr, ytr, Atr, n_feat, tf_mean=None, tf_std=
             if cfg['grad_clip'] > 0: torch.nn.utils.clip_grad_norm_(model.parameters(), cfg['grad_clip'])
             opt.step(); sched.step(); ema.update(model)
     ema.apply(model); return model
+# prediction inputs live on the GPU: uploaded once instead of copied and re-sent batch by batch on every pass
+# (same float32 values, same ops, same RNG stream -> same outputs); callers can pass an already-uploaded tensor
+def _dev(a): return a if torch.is_tensor(a) else torch.as_tensor(a, dtype=torch.float32, device=DEVICE)
 @torch.no_grad()
 # test-time augmentation: average over several lightly-augmented forward passes
 def predict_tta(model, Xb, M, C, tf_mean=None, tf_std=None, use_temp_feats=True, n_aug=8, chdrop_p=0.15, mask_pct=0.10, batch=32):
-    model.eval(); Xt = _tt(Xb); Mt = _tt(M); Ct = _tt(C)
+    model.eval(); Xt = _dev(Xb); Mt = _dev(M); Ct = _dev(C)
     tfm = _tt(tf_mean).to(DEVICE).view(1, -1) if use_temp_feats else None
     tfs = _tt(tf_std).to(DEVICE).view(1, -1) if use_temp_feats else None
     def one(aug):
@@ -339,7 +342,7 @@ def predict_tta(model, Xb, M, C, tf_mean=None, tf_std=None, use_temp_feats=True,
     return np.mean([one(False)] + [one(True) for _ in range(n_aug)], 0)
 # causal hour-by-hour prediction: zero out everything after hour h, then predict
 def predict_hourly(model, Xb, M, C, cutoffs, tf_mean=None, tf_std=None, use_temp_feats=True):
-    out = {}
+    out = {}; Xb = _dev(Xb); C = _dev(C)
     for h in cutoffs:
         s = h2slot(h); Mh = M.copy()
         if s < M.shape[1]: Mh[:, s:] = 0.0
@@ -605,15 +608,19 @@ REFM = [cached('reference', _K_REF, sd, lambda: OutcomeTransformer(CFG, N_FEAT).
                lambda: train_seed(CFG, sd, XB_tr, M_ms_tr, C_train_s, y_train, IIIC_TR, N_FEAT, TF_MEAN, TF_STD, anytime_aug=True))
         for sd in _bar(range(7, 7 + 10 * N_REF, 10), 'reference seeds', total=N_REF, unit='seed')]
 # teacher's hour-by-hour test prediction (TTA-averaged across seeds)
+# predict_hourly already returns every cutoff, so it runs once per model
 _pstep(f'reference: hour-by-hour test predictions ({len(REFM)} models x {len(KS)} cutoffs, test-time augmentation)')
-ref_hourly = {h: np.nanmean([predict_hourly(m, XB_te, M_ms_te, C_test_s, KS, TF_MEAN, TF_STD)[h] for m in REFM], 0)
-              for h in _bar(KS, 'reference test cutoffs', total=len(KS), unit='cutoff')}
+_XB_te_d, _C_te_d = _dev(XB_te), _dev(C_test_s)
+_ref_h = [predict_hourly(m, _XB_te_d, M_ms_te, _C_te_d, KS, TF_MEAN, TF_STD)
+          for m in _bar(REFM, 'reference models on test', total=len(REFM), unit='model')]
+ref_hourly = {h: np.nanmean([r[h] for r in _ref_h], 0) for h in KS}
+del _XB_te_d, _C_te_d, _ref_h
 covO = {h: (M_ms_te[:, :h2slot(h)].sum(1) > 0) for h in KS}
 REF_HOURLY = {h: auc(y_test[covO[h]], ref_hourly[h][covO[h]]) for h in KS}
 @torch.no_grad()
 # teacher's soft P(good) at each block on TRAIN -> the targets the twin is distilled toward
 def ref_soft_blocks(models, Xb, M, C):
-    soft = np.zeros((len(Xb), BLK), np.float32)
+    soft = np.zeros((len(Xb), BLK), np.float32); Xb = _dev(Xb); C = _dev(C)
     for b in _bar(range(BLK), 'teacher soft targets (train)', total=BLK, unit='block'):
         s = h2slot(b + 1); Mh = M.copy(); Mh[:, s:] = 0.0; valid = Mh.sum(1) > 0; Mf = Mh.copy(); Mf[~valid, 0] = 1.0
         p = np.mean([predict_tta(m, Xb, Mf, C, TF_MEAN, TF_STD, n_aug=0) for m in models], 0); p[~valid] = 0.5; soft[:, b] = p
@@ -704,8 +711,11 @@ def scenario(streams, use_clin, has_eeg):
                        lambda: train_seed(CFG, sd, Xtr, M_ms_tr, Ctr, y_train, IIIC_TR, n_feat, TF_MEAN, TF_STD, use_temp_feats=has_eeg, anytime_aug=True))
                 for sd in ABL_SEEDS]
         _pstep(f'    {"+".join(streams)}{"+clin" if use_clin else ""}: evaluating {len(mods)} models on test')
-        hr = {h: np.nanmean([predict_hourly(m, Xte, M_ms_te, Cte, KS, TF_MEAN, TF_STD, use_temp_feats=has_eeg)[h] for m in mods], 0) for h in KS}
-        p = np.mean([predict_tta(m, Xte, M_ms_te, Cte, TF_MEAN, TF_STD, use_temp_feats=has_eeg) for m in mods], 0)
+        Xte_d, Cte_d = _dev(Xte), _dev(Cte)
+        _hr = [predict_hourly(m, Xte_d, M_ms_te, Cte_d, KS, TF_MEAN, TF_STD, use_temp_feats=has_eeg) for m in mods]
+        hr = {h: np.nanmean([r[h] for r in _hr], 0) for h in KS}
+        p = np.mean([predict_tta(m, Xte_d, M_ms_te, Cte_d, TF_MEAN, TF_STD, use_temp_feats=has_eeg) for m in mods], 0)
+        del Xte_d, Cte_d
     finally:
         EEG0 = e0
     return [auc(y_test[covO[h]], hr[h][covO[h]]) for h in KS], p
