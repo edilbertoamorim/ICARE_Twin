@@ -37,6 +37,9 @@ EXPECTED = [
     ('cebra scaler',         'outputs/models/cebra_scaler.pkl'),
     ('twin weights',         'outputs/models/twin_models.pt'),
     ('twin pipeline',        'outputs/models/twin_feature_pipeline.pkl'),
+    ('reference weights',    'outputs/models/reference_models.pt'),
+    ('twin inference state', 'outputs/models/twin_inference_state.pkl'),
+    ('inference bundle',     'outputs/inference_bundle/bundle.pkl'),
     ('Fig 3 globes',         'outputs/figures/cebra/Fig3_cebra_globes.png'),
     ('Fig 2 twin',           'outputs/figures/cebra/__FIG2__'),
     ('prototype figure',     'outputs/figures/cebra/__PROTO__'),
@@ -46,6 +49,67 @@ EXPECTED = [
 ]
 # nothing generated may sit outside these two roots
 ROOTS = ('data', 'outputs')
+
+
+def external_checks(tmp, env):
+    """Score the internal test split as if it were an external set. The models and
+    transforms are frozen, so every deterministic number must equal the internal one."""
+    import numpy as np
+    import pandas as pd
+    bad = []
+    run = lambda *args: subprocess.run([sys.executable, str(ROOT / 'scripts' / 'run_external_eval.py'), *args],
+                                       cwd=ROOT, env=env, capture_output=True, text=True)
+    D, O = tmp / 'data', tmp / 'outputs'
+    # route B: the built dataset
+    eb = D / 'external'
+    (eb / 'dataset').mkdir(parents=True); (eb / 'tables').mkdir()
+    shutil.copy(D / 'dataset' / 'PPNet_data_test.npz', eb / 'dataset' / 'PPNet_data_external.npz')
+    shutil.copy(D / 'tables' / 'ICARE_clinical.csv', eb / 'tables' / 'ICARE_clinical.csv')
+    q = run()
+    if q.returncode:
+        return [f'external eval (route B) failed:\n{q.stdout[-1500:]}{q.stderr[-1500:]}']
+    xo = O / 'external' / 'external'
+    head = pd.read_csv(xo / 'headline.csv')
+    A = pd.read_csv(O / 'metrics' / 'twin' / 'metrics_A_headline.csv', index_col=0)
+    for mn, met in (('digital twin (raw)', 'AUROC'), ('digital twin (raw)', 'Brier'), ('digital twin (temp-scaled)', 'Brier')):
+        e = head[(head.model == mn) & (head.metric == met)].estimate.iloc[0]
+        if abs(e - A.loc[mn, met]) > 1e-4:
+            bad.append(f'{mn} {met}: external {e:.4f} != internal {A.loc[mn, met]:.4f}')
+    hour = pd.read_csv(xo / 'hourly.csv'); bh = pd.read_csv(O / 'metrics' / 'baselines' / 'baselines_hourly.csv')
+    for r in bh.itertuples():
+        e = hour[(hour.hours == r.hours) & (hour.model == r.model)]
+        if e.empty or abs(e.AUROC.iloc[0] - r.AUROC) > 1e-4 or abs(e.CI95_low.iloc[0] - r.CI95_low) > 1e-4:
+            bad.append(f'{r.model} at {r.hours} h: external {None if e.empty else round(e.AUROC.iloc[0], 4)} != internal {r.AUROC}')
+    ret = pd.read_csv(xo / 'retrieval.csv'); tk = pd.read_csv(O / 'metrics' / 'retrieval' / 'retrieval_topk_sweep.csv')
+    for r in tk[tk.chosen_on_train].itertuples():
+        e = ret[ret.hours == r.hours].AUROC
+        if e.empty or abs(e.iloc[0] - r.test_AUROC) > 1e-4:
+            bad.append(f'analog vote at {r.hours} h: external {None if e.empty else round(e.iloc[0], 4)} != internal {r.test_AUROC}')
+    xe = np.load(xo / 'cebra_embedding.npz', allow_pickle=True)
+    o = np.lexsort((xe['times'].astype(float), xe['patient_ids']))
+    diff = np.abs(xe['embedding'][o] - np.load(D / 'cebra' / 'embeddings_test.npz')['embedding']).max()
+    if diff > 1e-4:
+        bad.append(f'CEBRA embedding differs from the internal one (max |diff| {diff:.2e})')
+    print(f'external, route B: twin/baselines/retrieval reproduce internal; CEBRA max |diff| {diff:.1e}'
+          if not bad else 'external, route B: MISMATCH')
+    # route A: build from the raw ProtoPNet / qEEG / offsets files
+    ea = D / 'external_a'
+    (ea / 'tables').mkdir(parents=True)
+    (ea / 'raw').symlink_to(D / 'raw', target_is_directory=True)
+    shutil.copy(D / 'tables' / 'ICARE_clinical.csv', ea / 'tables' / 'ICARE_clinical.csv')
+    shutil.copy(D / 'tables' / 'split_test.csv', ea / 'tables' / 'external_ids.csv')
+    q = run('--external', str(ea), '--name', 'route_a')
+    if q.returncode:
+        return bad + [f'external eval (route A) failed:\n{q.stdout[-1500:]}{q.stderr[-1500:]}']
+    a, b = np.load(ea / 'dataset' / 'PPNet_data_external.npz', allow_pickle=True), np.load(D / 'dataset' / 'PPNet_data_test.npz', allow_pickle=True)
+    neq = [k for k in b.files if k not in a.files or not np.array_equal(a[k], b[k])]
+    if neq:
+        bad.append(f'route A dataset differs from the internal test split in {neq}')
+    ha = pd.read_csv(O / 'external' / 'route_a' / 'headline.csv')
+    if not np.allclose(ha.estimate.values[:12], head.estimate.values[:12], atol=1e-6, equal_nan=True):
+        bad.append('route A headline differs from route B')
+    print('external, route A: built dataset identical to the internal test split' if not neq else 'external, route A: MISMATCH')
+    return bad
 
 
 def main():
@@ -126,8 +190,12 @@ def main():
         for m in resume_bad:
             print('  FAIL', m)
 
-    ok = r.returncode == 0 and not bad and not stray and not resume_bad
-    print('\n' + ('PASS — full pipeline ran, every artifact in place, resume works'
+    ext_bad = external_checks(tmp, env) if r.returncode == 0 and not bad else ['skipped: pipeline failed']
+    for m in ext_bad:
+        print('  FAIL', m)
+
+    ok = r.returncode == 0 and not bad and not stray and not resume_bad and not ext_bad
+    print('\n' + ('PASS — full pipeline ran, every artifact in place, resume works, external scoring reproduces internal'
                   if ok else 'FAIL'))
     if bad:
         print(f'  {len(bad)} missing artifact(s)')
