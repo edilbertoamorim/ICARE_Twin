@@ -1,0 +1,3 @@
+pat_ICARE,cpc,cpc_bin,ROSC(minutes),age,sex,vfib,time_to_CA(seconds)
+ICARE_9001,1,good,18.0,54.0,M,1.0,43200
+ICARE_9002,5,poor,,71.0,F,0.0,7200
