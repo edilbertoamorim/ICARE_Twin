@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 from config import (PPNET_TRAIN, PPNET_TEST, prep, embeddings, TWIN_NPZ,
                     HANDOFF_STEP4, HANDOFF_MATCH, CLINICAL_CSV, PREPROCESS,
                     FIG_CEBRA, ROOT, OUT, PREP as PREP_CFG, TRAIN as TRAIN_CFG,
-                    TWIN_TRAIN)   # noqa: E402
+                    TWIN_TRAIN, MODELS_DIR, BUNDLE_DIR)   # noqa: E402
 
 PPNET = [PPNET_TRAIN, PPNET_TEST]
 TWIN = [HANDOFF_STEP4, HANDOFF_MATCH]
@@ -57,14 +57,16 @@ STEPS = [
     ('export for twin',   'run_export_for_twin.py',    PPNET + EMB,
      [TWIN_NPZ['train']], False, False),
     ('train twin',        'run_train_twin.py',         [TWIN_NPZ['train'], CLINICAL],
-     [HANDOFF_STEP4], False, False),
+     [HANDOFF_STEP4, MODELS_DIR / 'reference_models.pt', MODELS_DIR / 'twin_inference_state.pkl'], False, False),
+    ('inference bundle',  'run_export_bundle.py',      [HANDOFF_STEP4, MODELS_DIR / 'twin_inference_state.pkl'],
+     [BUNDLE_DIR / 'bundle.pkl'], True, True),
 ]
 
 # run order: the twin handoffs must exist before the figures that read them
 ORDER = ['run_build_dataset', 'run_cebra_features', 'run_train_cebra',
          'run_export_for_twin', 'run_train_twin', 'run_fig_globes',
          'run_fig_twin', 'run_fig_prototypes', 'run_embedding_eval',
-         'run_retrieval_ablation', 'run_baselines']
+         'run_retrieval_ablation', 'run_baselines', 'run_export_bundle']
 STEPS.sort(key=lambda st: ORDER.index(st[1][:-3]))
 FIGURE_STEPS = ('run_fig_globes', 'run_fig_twin', 'run_fig_prototypes')
 
