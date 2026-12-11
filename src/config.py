@@ -30,6 +30,16 @@ FIG_TWIN = OUT / 'figures' / 'twin'
 FIG_EVAL = OUT / 'figures' / 'eval'
 MODELS_DIR = OUT / 'models'
 METRICS_DIR = OUT / 'metrics'
+BUNDLE_DIR = Path(os.environ.get('CEBRA_BUNDLE', OUT / 'inference_bundle'))  # self-contained models + fitted transforms
+EXTERNAL_OUT = OUT / 'external'                                             # external-test-set reports
+
+# ── external test set (scripts/run_external_eval.py) ────────────────
+# Same layout as data/ (tables/, raw/ or dataset/), minus the train/test split:
+#   tables/ICARE_clinical.csv  tables/external_ids.csv
+#   raw/protopnet/<site>/*.npz raw/qeeg/*.csv raw/offsets.csv      (route A)
+#   dataset/PPNet_data_external.npz                                (route B)
+# File formats, with fake example rows: examples/README.md
+EXTERNAL_DIR = Path(os.environ.get('CEBRA_EXTERNAL', DATA / 'external'))
 
 for _d in (DATASET_DIR, CEBRA_DIR, TWIN_INPUT_DIR, TWIN_HANDOFF_DIR,
            FIG_CEBRA, FIG_TWIN, FIG_EVAL, MODELS_DIR, METRICS_DIR):
@@ -130,7 +140,12 @@ if os.environ.get('CEBRA_TWIN_SMOKE'):
 # ── Step 0: rebuilding PPNet_data_*.npz from ProtoPNet outputs ───────
 # Point these at the prototype-network artifacts
 # and run scripts/run_build_dataset.py. None of them ship with this folder.
-_SITES = ('MGH', 'ULB', 'YNH', 'BIDMC', 'BWH', 'UTW')
+# one folder per recording site under raw/protopnet/. The I-CARE six keep their order (it is part
+# of the build step's settings fingerprint); any other site folder found there is appended, sorted.
+_ICARE_SITES = ['MGH', 'ULB', 'YNH', 'BIDMC', 'BWH', 'UTW']
+_PP = RAW_DIR / 'protopnet'
+_found = {p.name for p in _PP.iterdir() if p.is_dir()} if _PP.is_dir() else set()
+_SITES = ([s for s in _ICARE_SITES if s in _found] + sorted(_found - set(_ICARE_SITES))) or _ICARE_SITES
 PREPROCESS = dict(
     PROTOPNET_DIRS      = [RAW_DIR / 'protopnet' / s for s in _SITES],
     BCI_CSV_DIR         = RAW_DIR / 'qeeg',

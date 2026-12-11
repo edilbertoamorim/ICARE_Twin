@@ -43,7 +43,7 @@ if _missing:
     log('cannot build the dataset — missing inputs:')
     for _m in _missing:
         log(_m, indent=1)
-    log('see data/README.md. Nothing was written.')
+    log('see examples/README.md for every input file. Nothing was written.')
     sys.exit(1)
 
 N = _P['EPOCHS_PER_SEGMENT']

@@ -38,7 +38,7 @@ from progress import bar as _bar, step as _pstep
 DATA_DIR = TWIN_INPUT_DIR
 OUT_DIR = TWIN_HANDOFF_DIR
 for _p, _w in ((DATA_DIR / 'PPNet Data Train with CEBRA COMBO V.npz', 'run the export-for-twin step first'),
-               (CLINICAL_CSV, 'see data/README.md')):
+               (CLINICAL_CSV, 'see examples/README.md')):
     if not _p.exists():
         raise SystemExit(f'missing {_p}  ({_w})')
 print('twin inputs :', DATA_DIR)
@@ -1045,6 +1045,14 @@ _pstep('compressing step4 handoff (~127 MB, takes a few minutes)')
 OUT = OUT_DIR / 'twin_step4_handoff.npz'; np.savez_compressed(OUT, **B)
 torch.save({'state_dicts': [m.state_dict() for m in TW], 'in_dim': int(Xf_tr.shape[2]), 'roll_dim': int(FT_tr.shape[2]), 'cfg': CFG2, 'twin_cfg': TWIN_CFG}, MODELS_DIR / 'twin_models.pt')
 pickle.dump({'BREF': BREF, 'clin_scaler': sc_clin, 'class_names': CLASS_NAMES, 'clin_cols': list(CLIN_COLS)}, open(MODELS_DIR / 'twin_feature_pipeline.pkl', 'wb'))
+# everything else a NEW (external) patient needs, all fitted on TRAIN only -> scripts/run_export_bundle.py
+torch.save({'state_dicts': [m.state_dict() for m in REFM], 'cfg': CFG, 'n_feat': int(N_FEAT)}, MODELS_DIR / 'reference_models.pt')
+pickle.dump({'clin_cols': list(CLIN_COLS), 'clin_median': _tmed, 'clin_scaler': sc_clin,
+             'clin_logreg': LogisticRegression(max_iter=1000, class_weight='balanced').fit(C_train_s, y_train),
+             'ms_scaler': sc_full, 'seq_len': SEQ_LEN, 'ms_dim': MS_DIM, 'stream_slices': STREAM_SLICES,
+             'eeg0': int(EEG0), 'tf_mean': TF_MEAN, 'tf_std': TF_STD, 'BREF': BREF, 'temperature': float(T),
+             'twin_cfg': CFG2, 'ref_cfg': CFG, 'n_feat': int(N_FEAT), 'cutoff_hours': list(KS)},
+            open(MODELS_DIR / 'twin_inference_state.pkl', 'wb'))
 README = {
     'train_pids / test_pids': 'patient ids; TRAIN = retrieval database, TEST = queries (Step 6)',
     'y_* / cpc_*': 'outcome good=1/poor=0 ; CPC score 1-5', 'mask_*': '(N,84) 1 if that 1h block was observed',
@@ -1061,7 +1069,8 @@ meta = dict(blocks=int(BLK), block_hours=1, hidden_dim=int(hid_tr.shape[2]), rol
             note='outcome+forecast = ensemble-mean over twin seeds; hidden = single seed (latent not averageable). Steps 5-6 read the npz only; models/pipeline are for embedding NEW patients.', readme=README)
 json.dump(meta, open(OUT_DIR / 'twin_step4_handoff_meta.json', 'w'), indent=2)
 d = np.load(OUT, allow_pickle=True)
-print('saved', OUT.name, '(%.0f MB)' % (OUT.stat().st_size / 1e6), '+ twin_models.pt + twin_feature_pipeline.pkl + twin_step4_handoff_meta.json')
+print('saved', OUT.name, '(%.0f MB)' % (OUT.stat().st_size / 1e6), '+ twin_models.pt + twin_feature_pipeline.pkl + twin_step4_handoff_meta.json'
+      '\n      + reference_models.pt + twin_inference_state.pkl (for scoring new patients)')
 for k in d.files: print(f'  {k:<20} {str(d[k].shape):<16} {d[k].dtype}')
 
 

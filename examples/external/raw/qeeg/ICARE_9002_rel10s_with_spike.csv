@@ -1,0 +1,3 @@
+file,rel_sec,corrmean,meanskewamp,sdspectent,shanavg,thetaalphamean,BCI,SIQ,SIQ_delta,SIQ_beta,SIQ_alpha,SIQ_theta,lv_l5,spike_count_of_SSD
+ICARE_9002_20200102_080000.mat,0,0.1374,-1.4046,-0.268,-0.1788,2.0387,0.92,-0.9449,0.1203,-0.7144,-2.1185,0.852,0.054,0
+ICARE_9002_20200102_080000.mat,10,-1.7625,0.0578,1.055,-0.7605,0.3928,0.88,0.7575,0.3955,1.9881,-0.4258,1.0537,-0.6484,1

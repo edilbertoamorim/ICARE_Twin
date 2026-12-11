@@ -9,6 +9,8 @@ Python 3.11, `pip install -r requirements.txt`. A GPU for twin training; the
 rest runs on CPU.
 
 Two ways in. They give the same results — route B just starts after the build.
+Every input file, with 1–2 rows of fake data in the right place:
+[`examples/README.md`](examples/README.md).
 
 ### Route A — from raw
 
@@ -16,7 +18,7 @@ Everything downstream is generated.
 
 | Path | Contents |
 |---|---|
-| `data/raw/protopnet/{MGH,ULB,YNH,BIDMC,BWH,UTW}/*.npz` | per-recording prototype-network outputs |
+| `data/raw/protopnet/<site>/*.npz` | per-recording prototype-network outputs, one folder per site (I-CARE: MGH, ULB, YNH, BIDMC, BWH, UTW) |
 | `data/raw/qeeg/` | per-patient 10 s qEEG csvs (with-spike set) |
 | `data/raw/offsets.csv` | time from ROSC per recording |
 | `data/tables/ICARE_clinical.csv` | age, sex, vfib, ROSC, time to arrest, CPC |
@@ -96,6 +98,35 @@ stopped. Copy the selected values into `config.TRAIN` yourself, then rerun
 from `train CEBRA` onwards (`python run_all.py --force` or delete the CEBRA
 outputs).
 
+## External test set (inference only)
+
+Scores a third-party cohort with the trained models. Nothing is fit on it:
+every scaler, PCA, imputation value, the temperature T, the decision
+thresholds (chosen on the internal test set), the retrieval k* (chosen on
+development patients), the HMM and the clinical-only model come from the
+inference bundle, which the pipeline writes to `outputs/inference_bundle/`.
+
+1. Put the external files in `data/external/` with the same layout as `data/`
+   ([`examples/external/`](examples/external) shows every file):
+   - always: `tables/ICARE_clinical.csv` (covariates + CPC)
+   - route A: `raw/protopnet/<site>/*.npz`, `raw/qeeg/*.csv`, `raw/offsets.csv`,
+     optionally `tables/external_ids.csv`
+   - route B: `dataset/PPNet_data_external.npz`
+2. `python scripts/run_external_eval.py` (or `--external <folder> --name <site>`),
+   or the external cell of the Colab notebook.
+3. Read `outputs/external/<name>/report.md`. Tables: headline metrics with 95% CIs
+   (twin raw and temperature-scaled, reference, clinical-only), paired
+   differences, AUROC by hour against the HMM and clinical baselines, fixed
+   cohorts, the frozen thresholds, decision curves, analog retrieval and its
+   calibration, internal vs external, and per-patient predictions.
+
+The external site must produce the ProtoPNet and qEEG inputs with the same
+upstream code (not in this repo). The bundle holds trained weights and
+development-patient summary features: check the data use agreement before
+sharing it. The smoke test scores the internal test split through this path and
+requires the twin, baseline, retrieval and CEBRA outputs to match the internal
+run exactly.
+
 ## Steps
 
 | Step | In | Out | Time |
@@ -111,6 +142,8 @@ outputs).
 | `run_embedding_eval` | prep + embeddings | metrics *(optional)* | ~4 min |
 | `run_retrieval_ablation` | handoffs | ablation table *(optional)* | ~3 s |
 | `run_baselines` | step-4 handoff | clinical-only and HMM baselines vs the twin *(optional)* | ~2 min |
+| `run_export_bundle` | models, handoffs, baseline + retrieval outputs | `outputs/inference_bundle/` *(optional)* | ~2 min |
+| `run_external_eval` *(not in run_all)* | `data/external/` + the bundle | `outputs/external/<name>/` | minutes |
 
 ## Output
 
@@ -120,6 +153,8 @@ outputs/figures/twin/    fig1-7
 outputs/figures/eval/    confusion · CPC · centroid distances
 outputs/models/          CEBRA and twin weights, scalers, feature pipeline
 outputs/metrics/twin/    13 tables + all_metrics.json
+outputs/inference_bundle/ models + every fitted transform, for scoring new patients
+outputs/external/<name>/ external-test-set tables + report.md
 ```
 Figures are written as interactive HTML, 600-dpi PNG and vector PDF.
 
@@ -133,6 +168,7 @@ run_all.py       the pipeline
 src/             config, constants, and one module per stage
 scripts/         one runner per stage
 tests/           smoke test + synthetic input generator
+examples/        every input file with 1-2 fake rows, and what each column means
 notebooks/       Colab versions of the figure, preprocessing and twin code
 docs/            pipeline diagram, class-encoding reference
 data/            inputs and intermediates   (gitignored)
@@ -163,23 +199,29 @@ on the same device.
 ## Reproduction
 
 Rebuilt end to end from prototype-network outputs — dataset, CEBRA embedding,
-and ~110 transformer trainings — and it lands on the published numbers:
+and 140 transformer trainings. The latest full run (Colab L4, Dec 4 2026,
+commit eecd3ca, CEBRA τ 0.25 / 64 units chosen by cross-validation on
+development patients) next to the earlier August run:
 
-| | Published | This pipeline |
+| | Aug 2026 run | Dec 4 2026 run |
 |---|---|---|
-| Twin AUROC @84h | 0.939 | 0.9394 |
-| Reference transformer | 0.935 | 0.9363 |
-| AUPRC | 0.892 | 0.8932 |
-| Brier, raw -> temp-scaled | 0.125 -> 0.106 | 0.125 -> 0.104 |
-| Temperature | 0.6 | 0.60 |
-| Sensitivity / specificity @0.5 | 0.922 / 0.807 | 0.922 / 0.802 |
-| TPR @ FPR<=0.05 | 0.766 | 0.762 |
+| Twin AUROC @84h | 0.939 | 0.938 |
+| Reference transformer | 0.935 | 0.936 |
+| AUPRC | 0.892 | 0.889 |
+| Brier, held-out raw -> temp-scaled | 0.125 -> 0.106 | 0.125 -> 0.108 |
+| Temperature | 0.60 | 0.625 |
+| Sensitivity / specificity @0.5 | 0.922 / 0.807 | 0.922 / 0.817 |
+| TPR @ FPR<=0.05 (poor) | 0.766 | 0.772 |
 | Cohort | 695 / 299 | 695 / 299 |
 
-Cost: ~6 min to build the dataset, ~6 min for CEBRA, ~15 h for the twin on one
-GPU. The ablation figure dominates that last number -- it retrains a 10-seed
+Only the CEBRA-based ablation rows move noticeably (about −0.012 AUROC): the
+twin and the reference transformer do not take the CEBRA embedding as input.
+
+Cost: ~6 min to build the dataset, ~7 min for CEBRA, and about 3–4 h for the
+twin step on one L4 (the Dec 4 run took 2 h 49 min with 53 of the 140 models
+loaded from checkpoints). The input ablation dominates — it trains a 10-seed
 ensemble per feature set. Set `TWIN_TRAIN['N_ABL']` lower in `src/config.py` to
-trade Figure 1's error bars for hours.
+trade Figure 1's error bars for time.
 
 ## Limits
 

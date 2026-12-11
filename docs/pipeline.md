@@ -41,12 +41,18 @@ flowchart TD
     HAND --> FK["twin performance figures"]
     HAND --> FH["HMM state transitions"]
 
+    TWIN --> BUN["outputs/inference_bundle/<br/>models + every fitted transform"]
+    CEBRA --> BUN
+    XIN["external site<br/>ProtoPNet + qEEG outputs, or built npz<br/>+ clinical table"] --> XEVAL["run_external_eval<br/>inference only, nothing refit"]
+    BUN --> XEVAL
+    XEVAL --> XOUT["outputs/external/&lt;name&gt;/<br/>tables + report.md"]
+
     classDef model fill:#872490,stroke:#333,color:#fff
     classDef data fill:#e8eaed,stroke:#888,color:#000
     classDef fig fill:#2d75d8,stroke:#333,color:#fff
-    class SPARC,CEBRA,TWIN,AGG,RET model
-    class EEG,PPOUT,QEEG,OFF,CLIN,SPLIT,NPZ,EMB,AUG,HAND data
-    class F3,F2,FP,FK,FH fig
+    class SPARC,CEBRA,TWIN,AGG,RET,XEVAL model
+    class EEG,PPOUT,QEEG,OFF,CLIN,SPLIT,NPZ,EMB,AUG,HAND,BUN,XIN data
+    class F3,F2,FP,FK,FH,XOUT fig
 ```
 
 ## The three models
@@ -65,9 +71,10 @@ index into BurstSupp (BCI < 0.5), Discontinuous (0.5–0.9), Continuous (≥ 0.9
 | Branch | State |
 |---|---|
 | raw EEG → ProtoPNet outputs | training code not in this repo; its outputs are the pipeline's input |
-| ProtoPNet outputs → `PPNet_data_*.npz` | wired as the build-dataset step; never executed |
+| ProtoPNet outputs → `PPNet_data_*.npz` | wired as the build-dataset step; run on synthetic files in the smoke test, never on the real raw files |
 | `PPNet_data_*.npz` → CEBRA → figures | **verified end to end, bit-reproducible** |
-| `… with CEBRA COMBO V.npz` → twin → figures | **verified on a 4-patient smoke run**; full cohort never run |
+| `… with CEBRA COMBO V.npz` → twin → figures | **full cohort run** (Colab L4, Dec 2026); every model checkpointed |
+| inference bundle → external test set | **verified on synthetic data**: scoring the internal test split through it reproduces the internal twin, baseline, retrieval and CEBRA outputs exactly; no real external cohort yet |
 
 CEBRA supervises on `cpc_binary` during **training only** — the encoder is
 `f(X) → 3-D`, so no label enters the forward pass at inference.
